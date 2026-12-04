@@ -5,7 +5,7 @@ Run:
     pytest -q
     pytest -q -k health
 
-Section 04 of this lesson deletes the body assertion on purpose and shows
+Section 03 of this lesson deletes the body assertion on purpose and shows
 the suite going green on a broken API. That experiment is the point of the
 whole unit, so do not skip it.
 """

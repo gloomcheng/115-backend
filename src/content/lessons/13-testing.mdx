@@ -11,6 +11,8 @@ import Callout from '../../components/Callout.astro';
 
 這一課要回答的問題不是「測試怎麼寫」，而是 **「怎麼知道一條測試有用」**。
 
+**斷言（assertion）是一句你要求必須為真的敘述。** 上面那個「斷言兩件事」就是這個意思：那條測試要求狀態碼是 `200`，也要求 Body 是 `{"ok": True}`。一條測試可以有好幾句斷言，一份測試檔就是一堆這樣的句子。
+
 `tests/` 裡面已經有一份寫好的測試，先跑一次：
 
 <Terminal title="bash — the suite is green">{`
@@ -151,11 +153,98 @@ tests/test_contract.py::test_create_without_name_is_rejected PASSED      [100%]
 7 passed in 0.39s
 `}</Terminal>
 
+### 03.1 先寫測試還是先寫程式：TDD
+
+到這裡會浮出一個順序問題：測試該寫在程式之前，還是之後？
+
+**TDD（test-driven development，測試驅動開發）的答案是「之前」**，而且它把這件事固定成三步：
+
+| 步驟 | 你做的事 | 你看到的結果 |
+| --- | --- | --- |
+| 紅 | 先寫一條描述新行為的測試，跑它 | 失敗，而且失敗的原因是你預期的那一個 |
+| 綠 | 寫最少的程式讓它通過 | 它通過，原本的測試也還在 |
+| 重構 | 在測試全綠的狀態下整理程式 | 整理完再跑一次，還是全綠 |
+
+三步裡只有第一步是新的。**紅的價值是把「我以為它會壞」換成一份證據**：一條新測試如果第一次跑就通過，你不知道它有沒有測到東西——可能那條路徑早就有人在測，也可能它根本沒被執行到。
+
+這個單元沒有用 TDD。它用的是同一個現象的反面：程式和測試都已經寫好、也已經全綠，我們**故意把程式弄壞**，看測試會不會紅。
+
+| 做法 | 它證明的事 |
+| --- | --- |
+| 先寫測試（TDD） | 這條測試在程式存在之前就被寫下來，它描述的是契約，不是我剛寫完的東西 |
+| 弄壞程式（本單元） | 這條測試抓得到這一類的壞法 |
+
+差別在順序，不在斷言。TDD 的第一步看到的紅，和你剛才看到的 `.F.....` 是同一個現象：測試在說「這裡不對」。
+
+紅要自己看一次。新增一個檔案 `tests/test_tdd_walkthrough.py`，只放一條測試，斷言一個**還不存在**的行為：
+
+<Terminal title="tests/test_tdd_walkthrough.py — 先寫測試，程式還沒寫">{`
+import pytest
+from fastapi.testclient import TestClient
+
+from main import app
+
+
+@pytest.fixture
+def client():
+    return TestClient(app, base_url="https://api.test")
+
+
+def test_delete_removes_the_note(client):
+    client.post("/notes", json={"name": "doomed", "title": "temp"})
+
+    assert client.delete("/notes/doomed").status_code == 204
+    assert client.get("/notes/doomed").status_code == 404
+`}</Terminal>
+
+<Callout type="note" title="新檔案要自己宣告一次 client">
+  `tests/test_contract.py` 裡那個 `client` fixture 只在它自己的檔案裡看得到。共用 fixture 的正式位置是 `conftest.py`，這個單元刻意不搬過去，讓你看見 fixture 和第一條測試寫在同一個檔案。
+</Callout>
+
+<Terminal title="bash — 紅" flavor="output">{`
+> pytest -q tests/test_tdd_walkthrough.py
+F                                                                        [100%]
+=================================== FAILURES ===================================
+________________________ test_delete_removes_the_note ________________________
+
+    def test_delete_removes_the_note(client):
+        client.post("/notes", json={"name": "doomed", "title": "temp"})
+
+>       assert client.delete("/notes/doomed").status_code == 204
+E       AssertionError: assert 405 == 204
+E        +  where 405 = <Response [405 Method Not Allowed]>.status_code
+
+tests/test_tdd_walkthrough.py:14: AssertionError
+1 failed in 0.20s
+`}</Terminal>
+
+`405` 不是「找不到」，是「這個路徑存在，但 `DELETE` 不被允許」。這條測試紅得有用：它告訴你缺的是 handler，不是路徑。單元 06 講過 `405` 和 `404` 的差別，這裡是那個差別第一次幫你定位問題。
+
+接著才寫那一段程式：
+
+<Terminal title="main.py — 補上 handler" flavor="output">{`
+@app.delete("/notes/{name}", status_code=204)
+def delete_note(name: str):
+    if name not in NOTES:
+        raise HTTPException(status_code=404, detail="Note not found")
+    del NOTES[name]
+`}</Terminal>
+
+<Terminal title="bash — 綠" flavor="output">{`
+> pytest -q
+........                                                                 [100%]
+8 passed in 0.15s
+`}</Terminal>
+
+這個練習不用繳交。做完把 `tests/test_tdd_walkthrough.py` 刪掉、`main.py` 拿掉那段 `delete_note`，回到七條測試的狀態——作業檢查的是那七條。
+
+**要在後面的單元用 TDD，只有一條規則：新增行為時，先寫那條測試，先讓它紅一次，再寫 handler。**
+
 ---
 
 ## 04. 測試裡的 `assert` 到底在做什麼
 
-`<Callout>` 之外沒有框架魔法。把上面那條失敗的測試攤開看，扣掉註解它其實只有三行：取得 response、取出 Body、拿它跟契約比。**那段註解是檔案裡原本就有的**，它先說明了這一條為什麼存在。
+把 02 節那條失敗的測試攤開看，扣掉註解它其實只有三行：取得 response、取出 Body、拿它跟契約比。**那段註解是檔案裡原本就有的**，它先說明了這一條為什麼存在。
 
 <Terminal title="tests/test_contract.py — the whole test, as it is in the file" flavor="output">{`
 def test_health_body_is_exactly_ok_true(client):
@@ -166,7 +255,7 @@ def test_health_body_is_exactly_ok_true(client):
     assert response.json() == {"ok": True}
 `}</Terminal>
 
-`assert` 是 Python 語言本身的關鍵字，意思是「如果這個不為真，就讓這條測試在這裡停下來並報錯」。**沒有註冊、沒有設定檔、沒有 runner 的特殊理解。**
+`assert` 是 Python 語言本身的關鍵字，把一句斷言寫成程式就是這個字：條件不成立就丟出 `AssertionError`，程式停在那一行。**沒有註冊、沒有設定檔，測試檔也不需要 import 任何東西。**
 
 這件事值得停下來，因為它決定了測試的形狀：**每一條測試就是一個你希望為真的敘述。** 寫不出那個敘述，代表你還不知道這條路徑的契約是什麼。
 
@@ -189,6 +278,8 @@ AssertionError
 `}</Terminal>
 
 `{"ok": "yes"} == {"ok": True}` 是 `False`，而且因為 `==` 對 `True` 和 `1` 的處理方式，這種寫法**不會**出現 Python 那個 `1 == True` 的陷阱。
+
+同一份斷言，裸 Python 只給你 `AssertionError` 這一行；pytest 會把它印成 `assert {'ok': 'yes'} == {'ok': True}`。差別來自 assertion rewriting：pytest 在載入測試檔時改寫過 `assert`，但它只改寫自己收集到的測試模組，被 import 的應用程式碼不動。
 
 <Callout type="important" title="用 `==` 比整個 Body，不要逐欄位比">
   `assert response.json()["ok"] is True` 會漏掉一件事：多出來的欄位。`assert response.json() == {"ok": True}` 會。
@@ -400,8 +491,10 @@ $ pytest -q -k state
 這一課的每一條主張都對應到下面其中一份文件：
 
 - [pytest — Get Started](https://docs.pytest.org/en/stable/getting-started.html)
+- [pytest — How to write and report assertions in tests (assertion rewriting)](https://docs.pytest.org/en/stable/how-to/assert.html)
 - [pytest — How to use fixtures](https://docs.pytest.org/en/stable/how-to/fixtures.html)
 - [pytest — How to invoke pytest / `-k` keyword selection](https://docs.pytest.org/en/stable/how-to/usage.html)
 - [FastAPI — Testing](https://fastapi.tiangolo.com/tutorial/testing/)
 - [Python — `assert` statement](https://docs.python.org/3/reference/simple_stmts.html#the-assert-statement)
+- [Martin Fowler — Test Driven Development（Red – Green – Refactor）](https://martinfowler.com/bliki/TestDrivenDevelopment.html)
 - [unittest — Assert methods (distinguishing `assertEquals` from `assertTrue`)](https://docs.python.org/3/library/unittest.html#assert-methods)
