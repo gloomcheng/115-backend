@@ -523,12 +523,237 @@ python3 week2_tool_dispatch.py
 
 ## Week 3：執行迴圈與對話狀態：把多輪步驟接起來
 
+**這週目標**：把 Week 2 的兩段呼叫改寫成一個迴圈。你要能指出每一輪 `messages` 長了幾筆、模型為什麼再要一次工具，以及迴圈憑什麼停下來。
+
 **心智模型**：Chat Completions API 本身不替你保存狀態；你的程式把每輪 assistant 訊息與 tool result 追加到 `messages` 後重送，才形成連續的工作過程。
 
-- **核心概念**：`while` 迴圈、append 順序（含 `tool_calls` 的 assistant 訊息 → 對應的 tool 訊息）、停止條件（回應沒有 `tool_calls`）、`max_steps` 上限。
-- **實作**：把 Week 2 改為迴圈；每輪印出 step 編號與本輪類型（`tool_call` / `final`）；以需要至少兩次工具呼叫的任務驗證。
-- **可觀察驗證**：log 可還原 `messages` 如何增長，以及為何在某一步停止。
-- **產出**：`week3_agent_loop.py` + 多步執行 log。
+### 1. 模型沒有記住任何東西
+
+每一次 `POST /chat/completions` 都是一次獨立的交易。伺服器只讀你這次送的 `messages`，回一個 `message`；它不回傳「這是第幾輪」，也不會保留你上一輪送過什麼。
+
+所以「對話」是你自己維護的資料結構。Week 2 你在程式裡 append 了兩次，那個 list 就是全部的狀態。迴圈只是把同一件事重複做，直到模型不再要求工具。
+
+### 2. 每一輪要決定三件事
+
+| 決定 | 看什麼 | 做錯會怎樣 |
+| --- | --- | --- |
+| 要不要繼續 | 這一輪的 `tool_calls` 是不是空的 | 空的卻繼續 → 多送一次沒必要的 Request；非空卻停 → 任務沒做完 |
+| 要 append 什麼 | 原樣的 assistant 訊息，加上每一筆 tool 結果 | 少 append assistant → 下一輪有 tool 結果卻沒有對應的呼叫 |
+| 什麼時候強制停 | `max_steps` | 模型一直要工具時，迴圈不會自己結束 |
+
+append 的順序是固定的：**先 assistant（含 `tool_calls`），再 `role: "tool"`**，而且每個 `tool_call_id` 要對上剛才那個 `id`。
+
+<Callout type="important" title="停止條件是 tool_calls，不是 content">
+  判準是 `tool_calls` 有沒有東西，不是 `content` 有沒有值。`content` 可以在同一輪同時有值（模型先說一句話再要求工具），拿它當停止條件會在錯誤的時機結束迴圈。
+</Callout>
+
+<Callout type="note" title="assistant 訊息要原樣 append">
+  Week 2 你 append 的是整個 `first` 物件，不是只取 `content`。Week 3 也一樣：模型下一輪要看見「我剛才要求了哪些工具」，靠的就是那則訊息裡的 `tool_calls`。
+</Callout>
+
+### 3. 把 Week 2 的兩段呼叫放進迴圈
+
+`call_model` 和 `http_get` 不改。差別是 `call_model` 每一輪都帶 `tools`，因為模型在每一輪都可能再要求一次工具。新增的是 `run`：
+
+<Terminal title="Python — the loop">{`
+def run(task):
+    messages = [{"role": "user", "content": task}]
+
+    for step in range(1, MAX_STEPS + 1):
+        before = len(messages)
+        message = call_model(messages)
+        calls = message.get("tool_calls") or []
+
+        if not calls:
+            print(f"step {step} final  messages {before}  stop: no tool_calls")
+            print("reply:", message.get("content"))
+            return message.get("content")
+
+        messages.append(message)
+        for call in calls:
+            result = dispatch(call["function"]["name"], call["function"]["arguments"])
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+
+        names = ", ".join(call["function"]["name"] for call in calls)
+        print(f"step {step} tool_call  {names}  messages {before} -> {len(messages)}")
+
+    print(f"max_steps {MAX_STEPS} reached  messages {len(messages)}")
+    return None
+`}</Terminal>
+
+三個地方值得停下來看：
+
+1. `before` 在呼叫前就記下來，同一行才能印出「這一輪把 `messages` 從幾筆加到幾筆」。
+2. `if not calls` 是唯一的正常出口。`return` 之後迴圈結束，不會再多送一次 Request。
+3. `max_steps` 的訊息印在迴圈外。走到那裡，代表模型在 `MAX_STEPS` 輪內都沒有給出最終答案。
+
+### 4. 用一個需要兩步的任務驗證
+
+任務要逼模型至少呼叫兩次工具，才看得出迴圈真的轉了兩圈：
+
+<Terminal title="bash — run week3_agent_loop.py">{`
+python3 week3_agent_loop.py
+`}</Terminal>
+
+輸出會長這樣（步數與回覆文字由模型決定，不會跟這裡一樣）：
+
+<Terminal title="bash — 兩次工具呼叫，第三步收尾" flavor="output">{`
+status: 200
+step 1 tool_call  http_get  messages 1 -> 3
+status: 200
+step 2 tool_call  http_get  messages 3 -> 5
+status: 200
+step 3 final  messages 5  stop: no tool_calls
+reply: 第一頁是 ...，第二頁是 ...。
+`}</Terminal>
+
+讀這個 log 的三件事：
+
+- `1 -> 3`：一則 assistant（含 `tool_calls`）加一則 tool。如果模型一次回兩筆 `tool_calls`，這裡會是 `1 -> 4`。
+- `messages` 每一輪只增加，不會被清空。整份歷史每一輪都重送一次。
+- `stop: no tool_calls` 是它停下來的原因，不是「已經兩步了」。
+
+### 5. 第二道停止理由：`max_steps`
+
+把 `MAX_STEPS` 改成 `1`，跑同一個任務：
+
+<Terminal title="bash — MAX_STEPS = 1" flavor="output">{`
+status: 200
+step 1 tool_call  http_get  messages 1 -> 3
+max_steps 1 reached  messages 3
+`}</Terminal>
+
+任務沒做完，程式停了。這就是 `max_steps` 的用途：**它是你對模型設的上限，不是模型對自己的約束。** 沒有這個上限，一個一直要求工具的模型可以讓程式跑不停，而每一輪都是一次計費的 Request。
+
+### 6. 完整的 `week3_agent_loop.py`
+
+<Terminal title="bash — create week3_agent_loop.py">{`
+cat > week3_agent_loop.py <<'PY'
+import json
+import os
+
+import requests
+
+API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+MODEL = "minimaxai/minimax-m3.1-flash"
+MAX_STEPS = 5
+
+HTTP_GET_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "http_get",
+        "description": "Fetch a URL with HTTP GET. Return status code and a short body summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Absolute http(s) URL to fetch.",
+                }
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+
+def call_model(messages):
+    api_key = os.environ["NVIDIA_API_KEY"]
+    resp = requests.post(
+        API_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": MODEL,
+            "messages": messages,
+            "tools": [HTTP_GET_TOOL],
+            "max_tokens": 512,
+            "temperature": 1,
+            "top_p": 0.95,
+        },
+        timeout=60,
+    )
+    print("status:", resp.status_code)
+    data = resp.json()
+    if not resp.ok:
+        print("error:", data.get("error", data))
+        raise SystemExit(1)
+    return data["choices"][0]["message"]
+
+
+def http_get(url):
+    resp = requests.get(url, timeout=10)
+    return {
+        "status_code": resp.status_code,
+        "body_summary": resp.text[:120],
+    }
+
+
+def dispatch(name, arguments):
+    if name != "http_get":
+        raise ValueError(f"unknown tool: {name}")
+    args = json.loads(arguments)
+    return http_get(args["url"])
+
+
+def run(task):
+    messages = [{"role": "user", "content": task}]
+
+    for step in range(1, MAX_STEPS + 1):
+        before = len(messages)
+        message = call_model(messages)
+        calls = message.get("tool_calls") or []
+
+        if not calls:
+            print(f"step {step} final  messages {before}  stop: no tool_calls")
+            print("reply:", message.get("content"))
+            return message.get("content")
+
+        messages.append(message)
+        for call in calls:
+            result = dispatch(call["function"]["name"], call["function"]["arguments"])
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+
+        names = ", ".join(call["function"]["name"] for call in calls)
+        print(f"step {step} tool_call  {names}  messages {before} -> {len(messages)}")
+
+    print(f"max_steps {MAX_STEPS} reached  messages {len(messages)}")
+    return None
+
+
+if __name__ == "__main__":
+    run("用 http_get 依序抓取 https://example.com 和 https://example.org，各用一句話說明內容。")
+PY
+`}</Terminal>
+
+### Week 3 繳交與自我檢查
+
+**要繳交到個人 GitHub repo**
+
+- `week3_agent_loop.py`：程式中不得包含 API key，也不要把 `.env` 一起提交。
+- 一次多步執行的 log：至少兩行 `tool_call`、一行 `final`，並標出你那一次的 `messages` 數量變化。
+
+**自己練習，不用繳交**
+
+- **把 `MAX_STEPS` 改成 `1` 再跑一次**，留下 log。用一句話回答：這張 log 證明程式停下來的原因是什麼？
+- **把 append 順序倒過來**（先 append tool，再 append assistant），跑一次，貼出實際收到的 status code 與回應內容，再用一句話說明這個順序為什麼不對，然後改回來。
+- **自我檢查能不能說明**：為什麼 assistant 訊息要原樣 append；為什麼停止條件是「沒有 `tool_calls`」而不是「`content` 不是 `null`」；`max_steps` 用完時，`messages` 裡還留著什麼。
+
+---
 
 ## Week 4：多工具與錯誤回填：失敗也是觀察資料
 
