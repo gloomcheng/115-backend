@@ -523,7 +523,7 @@ python3 week2_tool_dispatch.py
 
 ## Week 3：執行迴圈與對話狀態：把多輪步驟接起來
 
-**這週目標**：把 Week 2 的兩段呼叫改寫成一個迴圈。你要能指出每一輪 `messages` 長了幾筆、模型為什麼再要一次工具，以及迴圈憑什麼停下來。
+**這週目標**：把 Week 2 的兩段呼叫改寫成一個迴圈。你要能指出每一輪 `messages` 長了幾筆、模型為什麼再要一次工具、迴圈憑什麼停下來，以及它送出去的東西什麼時候會超過視窗。
 
 **心智模型**：Chat Completions API 本身不替你保存狀態；你的程式把每輪 assistant 訊息與 tool result 追加到 `messages` 後重送，才形成連續的工作過程。
 
@@ -740,6 +740,77 @@ if __name__ == "__main__":
 PY
 `}</Terminal>
 
+### 7. context 是一條會用完的走道
+
+前面每一張 log 都長著同一個形狀：`messages` 每一輪只增加。你送出去的不是這一輪新增的東西，是整份歷史。這件事在 120 字的 `body_summary` 上看不出代價，換成整頁就看得到。
+
+量一次。同一個迴圈、同一個任務、同一台替身伺服器，只改 `http_get` 回傳多少：`resp.text[:120]` 對上 `resp.text`。伺服器上那三頁各 17,635 bytes。
+
+<Terminal title="bash — 截斷 120 字，每一輪的歷史大小" flavor="output">{`
+step 0  messages  1  tokens      41
+step 1  messages  3  tokens     187
+step 2  messages  5  tokens     333
+step 3  messages  7  tokens     479
+step 4  final  no tool_calls
+`}</Terminal>
+
+<Terminal title="bash — 整頁不截斷，同一個任務" flavor="output">{`
+step 0  messages  1  tokens      41
+step 1  messages  3  tokens    9174
+step 2  messages  5  tokens   18307
+step 3  messages  7  tokens   27440
+step 4  final  no tool_calls
+`}</Terminal>
+
+兩張的訊息數一模一樣：1、3、5、7。差別只在每一則 `role: "tool"` 的訊息有多大。
+
+| | 截斷 120 字 | 整頁 |
+| --- | --- | --- |
+| 最後的 `messages` | 7 筆 | 7 筆 |
+| 最後的 tokens | 479 | 27,440 |
+| 四輪總共送出 | 1,040 | 54,962 |
+
+第三列要自己加一次：`41 + 9,174 + 18,307 + 27,440`。同一頁的內容在第一輪送一次、第二輪再送一次、第三輪又送一次——**每一輪都重送整份歷史，所以同一段內容會被算好幾次**。訊息數是線性成長，送出量是平方成長。
+
+token 數用 tiktoken 的 `o200k_base` 算。它跟課程模型的 tokenizer 不一樣，所以看的是成長的形狀，不是帳單上的絕對值。
+
+這些數字是對一台本機的替身伺服器跑出來的，你不用花 API 額度也能重做。要量自己的，在 `call_model` 裡每輪多印一個欄位：Response Body 的 `usage.prompt_tokens` 就是那一輪送出去的 input token 數。Week 1 的 `curl` 輸出最下面就有這個物件。
+
+### 8. 撞牆時沒有人會替你收手
+
+**模型看不到這些數字。** 它不知道這次請求佔了視窗多少，也不知道還剩多少。所以「它會在快滿之前自己停下來」不會發生：它只在覺得任務完成時停手，而那是另一件事。
+
+四種停下來的方式，只有第一種是任務真的做完了：
+
+| 停下來的理由 | 誰決定的 | 你看到什麼 |
+| --- | --- | --- |
+| 任務完成 | 模型 | `step 4 final  no tool_calls` |
+| 你設的上限 | 你的程式 | `max_steps 5 reached` |
+| 輸入超過視窗 | 沒有人 | 400，這一次請求沒有完成 |
+| 輸出撞到 `max_tokens` | 沒有人 | `finish_reason` 是 `length`，句子斷在半途 |
+
+第四列那個欄位 Week 1 就看過：正常回覆是 `"finish_reason": "stop"`。
+
+第三列要親眼看一次。替身伺服器設了 8,000 token 的假上限（不是 MiniMax 的真實上限，是為了讓撞牆發生在你能觀察的三頁之內）：
+
+<Terminal title="bash — 整頁那一次，第二輪就停了" flavor="output">{`
+step 0  messages  1  tokens      41  largest role: user
+status: 200
+step 1  messages  3  tokens    9174  largest role: tool
+status: 400
+error: {'message': 'input is too large: 9174 tokens, this stand-in server accepts 8000', 'type': 'invalid_request_error'}
+`}</Terminal>
+
+用的是同一個 `call_model`、同一段 `SystemExit(1)`，所以程式就停在那裡：任務沒做完，已經抓到的兩頁留在一個不會被寫出的 list 裡。
+
+### 9. 這三條規則之後每一週都用得到
+
+1. **工具輸出要有預算。** 回 120 字還是 17,635 bytes 是你的選擇，不是工具的選擇。要判斷一頁有幾列商品，`len` 就夠；要判斷內容對不對，才需要那幾行。
+2. **要重讀的東西放在 context 外面。** 檔案、log、待辦清單。`messages` 是快取，不是資料庫：被截掉的東西必須能從磁碟再拿一次，否則截斷就等於資料遺失。
+3. **硬性上限由程式執行。** `max_steps`、每一輪的 token 預算、總時間。表格裡第二種停止理由只有在你真的寫了 `if` 之後才存在。
+
+真正的 coding agent 就是把這三條做成工程：Claude Code 在接近上限時摘要歷史、開一個新的視窗，並把待辦寫在 context 外面；Codex 把同一件事叫 compaction，分成 `remote` 與 `local` 兩種。你從 Week 4 開始寫的每一個工具，都先過第 1 條。
+
 ### Week 3 繳交與自我檢查
 
 **要繳交到個人 GitHub repo**
@@ -751,6 +822,7 @@ PY
 
 - **把 `MAX_STEPS` 改成 `1` 再跑一次**，留下 log。用一句話回答：這張 log 證明程式停下來的原因是什麼？
 - **把 append 順序倒過來**（先 append tool，再 append assistant），跑一次，貼出實際收到的 status code 與回應內容，再用一句話說明這個順序為什麼不對，然後改回來。
+- **把 `body_summary` 改成不截斷再跑同一個任務**，貼出你每一輪的 `usage.prompt_tokens`，用一句話說明：訊息數一樣，送出量為什麼差這麼多。
 - **自我檢查能不能說明**：為什麼 assistant 訊息要原樣 append；為什麼停止條件是「沒有 `tool_calls`」而不是「`content` 不是 `null`」；`max_steps` 用完時，`messages` 裡還留著什麼。
 
 ---
