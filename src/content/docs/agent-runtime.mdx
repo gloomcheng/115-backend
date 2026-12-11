@@ -829,12 +829,459 @@ error: {'message': 'input is too large: 9174 tokens, this stand-in server accept
 
 ## Week 4：多工具與錯誤回填：失敗也是觀察資料
 
-**心智模型**：真實環境會逾時、回 404、或收到不合法參數。程式要捕捉錯誤並把結果結構化回填，讓模型能根據觀察修正或停止。
+**這週目標**：讓一次工具失敗變成模型讀得到的資料。Week 3 的 `dispatch` 遇到不認識的工具或壞掉的參數就直接拋例外，程式當場結束；這週同一條路徑要改成回傳一份失敗紀錄，模型在下一輪讀到它，自己決定換工具或修正參數。
 
-- **核心概念**：工具註冊表、多工具 schema、參數解析與驗證、timeout/例外處理、統一結果格式（成功/失敗都可序列化）。
-- **實作**：擴充到 2–3 個工具（建議 `http_get` 與 `read_file`）；處理未知工具、JSON 參數錯誤、連線失敗與非 2xx 回應；刻意觸發一個失敗案例。
-- **可觀察驗證**：失敗 log 顯示錯誤被捕捉、寫入 tool result，下一輪模型回應能引用或回報該錯誤。
-- **產出**：`week4_multi_tools.py` + 成功與失敗各一組 log。
+### 1. Week 3 的 `dispatch` 只有一個正常出口
+
+Week 3 的 `dispatch` 只有五行，其中兩個出口是例外：
+
+<Terminal title="Python — Week 3 的 dispatch" flavor="output">{`
+def dispatch(name, arguments):
+    if name != "http_get":
+        raise ValueError(f"unknown tool: {name}")
+    args = json.loads(arguments)
+    return http_get(args["url"])
+`}</Terminal>
+
+例外不是回傳值。它沿著呼叫堆疊往上走，`run()` 沒有接住，程式在 `dispatch` 這一層就結束，離開碼是 1。你在終端機看到的是最後一行：
+
+<Terminal title="bash — 兩種壞掉的呼叫，兩行結尾" flavor="output">{`
+ValueError: unknown tool: rm_rf
+json.decoder.JSONDecodeError: Expecting value: line 1 column 9 (char 8)
+`}</Terminal>
+
+你看到了，模型沒看到。程式停下的那一刻，這一輪的 Request 沒有送出、tool result 沒有回填、log 裡什麼都沒有。模型只會覺得對話斷了，因為對話真的斷了。
+
+### 2. 工具註冊表：加一個工具是加一筆 entry
+
+兩個工具之後，`if name != "http_get"` 撐不住：第二個工具要加一個 `elif`，第三個再加一個。分派邏輯跟著工具數量長大，而每個分支裡都重複同一件事——解析參數、呼叫、回傳。
+
+把「有哪些工具」搬到一張表，`dispatch` 只查表：
+
+<Terminal title="Python — 一張表放完所有工具" flavor="output">{`
+TOOLS = {
+    "http_get": {"schema": HTTP_GET_SCHEMA, "handler": http_get},
+    "read_file": {"schema": READ_FILE_SCHEMA, "handler": read_file},
+}
+
+TOOL_SCHEMAS = [tool["schema"] for tool in TOOLS.values()]
+`}</Terminal>
+
+| 欄位 | 誰讀它 | 什麼時候用 |
+| --- | --- | --- |
+| `schema` | API 與模型 | 每一輪放進 Request 的 `tools` |
+| `handler` | 你的程式 | 模型指定這個名字時執行 |
+
+`TOOL_SCHEMAS` 是從同一張表推出來的，不是另外抄一份。同樣的道理，必填欄位也不另外存，直接讀 schema 裡那一份：
+
+<Terminal title="Python — required 只有一份" flavor="output">{`
+required = tool["schema"]["function"]["parameters"].get("required", [])
+`}</Terminal>
+
+schema 是模型看到的合約。另外抄一份必填清單，兩份就會分歧；分歧的那天，模型照著 schema 送、程式說缺欄位，兩邊都覺得自己對。
+
+### 3. 成功與失敗回同一個信封
+
+一個 assistant 訊息可以同時帶好幾筆 `tool_calls`，每一筆你都要回一則 `role: "tool"` 訊息。Chat Completions 的 tool 訊息只有 `role`、`content`、`tool_call_id` 三個欄位，沒有地方標記「這次失敗了」。失敗只能寫在 `content` 裡。
+
+那就讓成功與失敗共用一個信封：
+
+<Terminal title="Python — 兩種結果，同一個形狀" flavor="output">{`
+def ok(tool, result):
+    return {"ok": True, "tool": tool, "result": result}
+
+
+def fail(tool, error_type, message, **extra):
+    return {"ok": False, "tool": tool, "error": {"type": error_type, "message": message, **extra}}
+`}</Terminal>
+
+`content` 是 `json.dumps(...)` 之後的字串，所以信封裡的每個值都必須可序列化。例外物件不行，`requests` 的 response 也不行。這是「統一結果格式」真正的要求：不是好看，是寫得進 `content`。
+
+`tool` 這個欄位看起來多餘，因為 `tool_call_id` 已經對得回呼叫。它讓 log 的每一行自己站得住：讀 log 的人不必回頭找那個 id 是哪一個工具。
+
+### 4. `ok` 回答的是「工具有沒有把工作做完」
+
+六種情況，處理的位置不一樣。同一個 `except` 全部接住，模型會拿到同一種錯誤，而它需要的是知道下一步改什麼。
+
+| 發生什麼 | 在哪裡接住 | 模型收到 | 模型能做什麼 |
+| --- | --- | --- | --- |
+| 呼叫不存在的工具 | `TOOLS.get` | `ok: false`、`unknown_tool`、`available` | 換一個存在的名字 |
+| `arguments` 不是合法 JSON | `json.loads` | `ok: false`、`bad_arguments_json`、`received` | 重送一次，參數寫成物件 |
+| 少了必填欄位 | schema 的 `required` | `ok: false`、`missing_argument`、`expected` | 補上欄位 |
+| 連線被接受但沒有回應 | `requests.Timeout` | `ok: false`、`timeout` | 換位址或停止 |
+| 檔案不存在 | `FileNotFoundError` | `ok: false`、`file_not_found`、`path` | 換路徑或換工具 |
+| 對方回 404 | 沒有例外 | `ok: true`、`status_code` 404 | 讀狀態碼決定下一步 |
+
+最後一列值得停下來看。`requests.get` 對 404 不拋例外：HTTP 交易完成了，對方也回答了，只是答案是不存在。所以 `http_get` 回的是 `ok: true` 加上 `status_code: 404`。
+
+`ok` 描述的是工具有沒有把工作做完，不是結果你喜不喜歡。把 404 也丟進 `error`，模型讀到的就是一個分類標籤，而不是對方回的狀態碼。`unknown_tool` 不一樣：工具根本沒有開始跑，沒有對方，也沒有回應可讀。
+
+### 5. 先在本機把七種情況打出來
+
+這七個案例不需要 API key，也不需要模型。你可以用固定字串呼叫 `dispatch`，不必等模型產生一次壞掉的 `tool_call`。先把工具層驗完，再把模型接上來，出錯時才知道是哪一層。
+
+本機準備兩個目標：一個真的 HTTP 伺服器，和一個接受連線但永不回應的 socket。
+
+<Terminal title="bash — 兩個本機目標">{`
+mkdir -p week4-site
+printf '<p>hello</p>\\n' > week4-site/index.html
+(cd week4-site && python3 -m http.server 8000 --bind 127.0.0.1) &
+sleep 30 | nc -l 8001 &
+`}</Terminal>
+
+`nc` 只負責接受連線。前面接一個 `sleep`，是讓它的 stdin 保持開著：stdin 一關，`nc` 就把連線收掉，你會拿到 `connection_error` 而不是 `timeout`。
+
+然後跑七個案例：
+
+<Terminal title="bash — 七個案例">{`
+python3 - <<'PY'
+import time
+
+import week4_multi_tools as agent
+
+cases = [
+    ("rm_rf", '{"path": "/"}'),
+    ("http_get", '{"url": '),
+    ("http_get", "{}"),
+    ("read_file", '{"path": "notes.txt"}'),
+    ("http_get", '{"url": "http://127.0.0.1:8000/"}'),
+    ("http_get", '{"url": "http://127.0.0.1:8000/missing"}'),
+    ("http_get", '{"url": "http://127.0.0.1:8001/"}'),
+]
+
+for name, arguments in cases:
+    started = time.monotonic()
+    result = agent.dispatch(name, arguments)
+    elapsed = time.monotonic() - started
+    if result["ok"]:
+        print(f"{name:10} ok      status {result['result']['status_code']}  {elapsed:.1f}s")
+    else:
+        print(f"{name:10} failed  {result['error']['type']}  {elapsed:.1f}s")
+PY
+`}</Terminal>
+
+<Terminal title="bash — 七輪，全部回到終端機" flavor="output">{`
+rm_rf      failed  unknown_tool  0.0s
+http_get   failed  bad_arguments_json  0.0s
+http_get   failed  missing_argument  0.0s
+read_file  failed  file_not_found  0.0s
+http_get   ok      status 200  0.1s
+http_get   ok      status 404  0.0s
+http_get   failed  timeout  10.0s
+`}</Terminal>
+
+`timeout` 那一行花了 10 秒，其餘都是 0 秒。那個 10 是 `http_get` 裡的 `timeout=10`：連線建立了，但對方不說話，`requests` 等滿十秒才放手。沒有這個參數，它會一直等，迴圈也一直等。
+
+`bad_arguments_json` 的 `received` 是模型實際送出的字串，截到 200 字。訊息裡的 `line 1 column 9` 是 `json` 模組數出來的位置，它在說字串斷在哪一個字元。
+
+完整的一筆長這樣：
+
+<Terminal title="bash — unknown_tool 的回填內容" flavor="output">{`
+{"ok": false, "tool": "rm_rf", "error": {"type": "unknown_tool", "message": "no tool named rm_rf", "available": ["http_get", "read_file"]}}
+`}</Terminal>
+
+跑完記得關掉那兩個背景程序。
+
+### 6. 完整的 `week4_multi_tools.py`
+
+在 Week 3 的檔案上改，改動集中在四處：
+
+| Week 3 | Week 4 |
+| --- | --- |
+| 一個工具，`dispatch` 裡一個 `if` | 兩個工具，`TOOLS` 註冊表 |
+| 例外往上冒，程式停下 | 失敗寫進信封，回填給模型 |
+| 參數直接索引 | 先驗 schema 的 `required` |
+| `MAX_STEPS = 5` | `MAX_STEPS = 6` |
+
+`MAX_STEPS` 多留一步給「失敗後重試」。迴圈的骨架沒有動：仍然是每輪送出整份 `messages`，仍然在沒有 `tool_calls` 時收尾，仍然有硬性上限。
+
+<Terminal title="bash — create week4_multi_tools.py">{`
+cat > week4_multi_tools.py <<'PY'
+import json
+import os
+
+import requests
+
+API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+MODEL = "minimaxai/minimax-m3.1-flash"
+MAX_STEPS = 6
+
+HTTP_GET_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "http_get",
+        "description": "Fetch a URL over HTTP GET. Return the status code and a short body summary.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Absolute http(s) URL to fetch.",
+                }
+            },
+            "required": ["url"],
+        },
+    },
+}
+
+READ_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Read a UTF-8 text file from the working directory. Return the first 200 characters.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file, relative to the working directory.",
+                }
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+
+def http_get(url):
+    resp = requests.get(url, timeout=10)
+    return {"status_code": resp.status_code, "body_summary": resp.text[:120]}
+
+
+def read_file(path):
+    with open(path, encoding="utf-8") as handle:
+        return {"path": path, "text": handle.read()[:200]}
+
+
+TOOLS = {
+    "http_get": {"schema": HTTP_GET_SCHEMA, "handler": http_get},
+    "read_file": {"schema": READ_FILE_SCHEMA, "handler": read_file},
+}
+
+TOOL_SCHEMAS = [tool["schema"] for tool in TOOLS.values()]
+
+
+def ok(tool, result):
+    return {"ok": True, "tool": tool, "result": result}
+
+
+def fail(tool, error_type, message, **extra):
+    return {"ok": False, "tool": tool, "error": {"type": error_type, "message": message, **extra}}
+
+
+def dispatch(name, arguments):
+    tool = TOOLS.get(name)
+    if tool is None:
+        return fail(name, "unknown_tool", f"no tool named {name}", available=sorted(TOOLS))
+
+    try:
+        args = json.loads(arguments)
+    except json.JSONDecodeError as exc:
+        return fail(name, "bad_arguments_json", str(exc), received=arguments[:200])
+
+    if not isinstance(args, dict):
+        return fail(
+            name, "bad_arguments_json", "arguments must be a JSON object", received=arguments[:200]
+        )
+
+    required = tool["schema"]["function"]["parameters"].get("required", [])
+    missing = [key for key in required if key not in args]
+    if missing:
+        return fail(
+            name,
+            "missing_argument",
+            f"missing: {', '.join(missing)}",
+            expected=required,
+            received=list(args),
+        )
+
+    try:
+        return ok(name, tool["handler"](**args))
+    except FileNotFoundError:
+        return fail(name, "file_not_found", f"no file at {args.get('path')}", path=args.get("path"))
+    except requests.Timeout:
+        return fail(name, "timeout", "the server accepted the connection but never answered")
+    except requests.RequestException as exc:
+        return fail(name, "connection_error", str(exc), url=args.get("url"))
+    except Exception as exc:
+        return fail(name, "tool_crashed", f"{type(exc).__name__}: {exc}")
+
+
+def call_model(messages):
+    api_key = os.environ["NVIDIA_API_KEY"]
+    resp = requests.post(
+        API_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": MODEL,
+            "messages": messages,
+            "tools": TOOL_SCHEMAS,
+            "max_tokens": 512,
+            "temperature": 1,
+            "top_p": 0.95,
+        },
+        timeout=60,
+    )
+    print("status:", resp.status_code)
+    data = resp.json()
+    if not resp.ok:
+        print("error:", data.get("error", data))
+        raise SystemExit(1)
+    return data["choices"][0]["message"]
+
+
+def run(task):
+    messages = [{"role": "user", "content": task}]
+
+    for step in range(1, MAX_STEPS + 1):
+        before = len(messages)
+        message = call_model(messages)
+        calls = message.get("tool_calls") or []
+
+        if not calls:
+            print(f"step {step} final  messages {before}  stop: no tool_calls")
+            print("reply:", message.get("content"))
+            return message.get("content")
+
+        messages.append(message)
+        for call in calls:
+            result = dispatch(call["function"]["name"], call["function"]["arguments"])
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False),
+                }
+            )
+            print(
+                f"step {step} tool_call  {result['tool']}  ok {result['ok']}"
+                f"  messages {before} -> {len(messages)}"
+            )
+
+    print(f"max_steps {MAX_STEPS} reached  messages {len(messages)}")
+    return None
+
+
+if __name__ == "__main__":
+    run("先讀 notes.txt；讀不到就抓 https://example.com，並說明兩次結果的差別。")
+PY
+`}</Terminal>
+
+`except` 的順序不能換。`requests.Timeout` 是 `RequestException` 的子類，先寫 `RequestException` 的話，`timeout` 那個分支永遠輪不到。
+
+<Callout type="warning" title="read_file 目前沒有路徑限制">
+  `read_file` 給什麼路徑就讀什麼路徑，包含 `../` 往上跳。這週先讓它讀得到；路徑限制與 `--dry-run` 是 Week 5 的事。
+</Callout>
+
+### 7. 用替身模型驗證回填有沒有到達
+
+工具層驗完，下一個問題是「回填真的進了下一輪的 Request 嗎」。這件事也不用花 API 額度：`run()` 只依賴 `call_model` 這個名字，把它換成照劇本回傳 `tool_calls` 的函式，其餘程式一行都不用改。
+
+<Terminal title="bash — 替身模型跑固定劇本">{`
+python3 - <<'PY'
+import json
+
+import week4_multi_tools as agent
+
+script = [
+    ("read_file", '{"path": "notes.txt"}'),
+    ("http_get", '{"url": "http://127.0.0.1:8000/"}'),
+]
+
+
+def stand_in_model(messages):
+    index = len([m for m in messages if m["role"] == "tool"])
+    if index < len(script):
+        name, arguments = script[index]
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": f"call_{index + 1}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+            ],
+        }
+    results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+    print("model sees:", [(item["tool"], item["ok"]) for item in results])
+    return {"role": "assistant", "content": "讀不到 notes.txt，改用 http_get 拿到 200。"}
+
+
+agent.call_model = stand_in_model
+agent.run("先讀 notes.txt；讀不到就抓本機的首頁。")
+PY
+`}</Terminal>
+
+<Terminal title="bash — 失敗回填之後，迴圈還在轉" flavor="output">{`
+step 1 tool_call  read_file  ok False  messages 1 -> 3
+step 2 tool_call  http_get  ok True  messages 3 -> 5
+model sees: [('read_file', False), ('http_get', True)]
+step 3 final  messages 5  stop: no tool_calls
+reply: 讀不到 notes.txt，改用 http_get 拿到 200。
+`}</Terminal>
+
+`model sees` 是替身模型把每一則 tool 訊息 `json.loads` 之後印出來的。它證明兩件事：失敗那筆被寫成合法 JSON 進了 `messages`，成功那筆也在，而且兩筆都落在同一個 list 裡。真的模型做的事跟這一行一樣，它拿到的也是同一個字串。
+
+### 8. 換回真的模型，任務要逼出一次失敗
+
+替身模型只存在上一段那個 here-doc 裡，檔案本身沒有被動過。直接跑 `week4_multi_tools.py`，`call_model` 就是真的模型，`__main__` 的任務已經把順序寫死：
+
+<Terminal title="bash — run week4_multi_tools.py">{`
+python3 week4_multi_tools.py
+`}</Terminal>
+
+<Terminal title="bash — 一次失敗、一次成功、第三步收尾" flavor="output">{`
+status: 200
+step 1 tool_call  read_file  ok False  messages 1 -> 3
+status: 200
+step 2 tool_call  http_get  ok True  messages 3 -> 5
+status: 200
+step 3 final  messages 5  stop: no tool_calls
+reply: notes.txt 讀不到，改用 http_get 拿到 200，首頁內容是 ...
+`}</Terminal>
+
+步數與文字由模型決定。這個形狀裡要出現三件事：
+
+- 第一輪 `ok False` 之後還有第二輪的 `status: 200`。例外沒有中斷程式。
+- `messages` 從 1 到 3、再從 3 到 5。失敗那筆跟成功那筆一樣佔一則訊息。
+- `reply` 要提到讀不到檔案，或直接引用 `file_not_found`。模型引用得到那個錯誤，才叫回填成功。
+
+模型不會自己挑一個壞掉的路徑。任務裡把順序寫死（先讀不存在的檔案、再換工具），失敗才會發生在你能截圖的位置。
+
+### 9. 錯誤訊息是下一輪的 prompt
+
+`fail()` 的第二個參數是型別，第三個是訊息。這兩個字串會被放進 `content`、送去模型、也留在 log 裡。它同時是給人看的紀錄，和給模型看的指令。
+
+寫的時候只放三件事：發生什麼、你送出了什麼、還有哪些選項。
+
+| 不要這樣寫 | 原因 | 改成 |
+| --- | --- | --- |
+| `KeyError: 'url'` | 只說少了東西，沒說少了哪一個 | `missing: url`，加上 `expected` |
+| 整段 traceback | 行號是給手上有那份原始碼的人看的 | `type` 加 `message` |
+| `something went wrong` | 模型無法從這句話做任何決定 | `unknown_tool` 加 `available` |
+
+第三列最值得比較。`available` 是 `["http_get", "read_file"]`，模型讀到就知道下一個該用哪一個名字；`something went wrong` 只會讓它重試同一個不存在的名字。
+
+錯誤訊息也會帶著輸入：`received`、`path`、`url`。這些值會被送去模型，也會進 log，所以只截需要的部分。整份 Request、`Authorization` Header、一大段 Response Body 都不該出現在這裡。Week 5 會把 log 正式做成 trace 檔，這個習慣先養起來。
+
+### Week 4 繳交與自我檢查
+
+**要繳交到個人 GitHub repo**
+
+- `week4_multi_tools.py`：兩個工具、`dispatch` 不拋例外，程式中不得包含 API key。
+- 成功與失敗各一組 log：失敗那組要看到 `ok False`、`error.type`，以及下一輪回應提到那個錯誤。
+
+**自己練習，不用繳交**
+
+- **把 `dispatch` 裡的 `try`/`except` 全部拿掉**，跑同一個任務，貼出程式停在哪一行。用一句話說明：模型從第幾輪之後就收不到任何東西？
+- **把 `http_get` 回傳的 `status_code` 拿掉**（只留 `body_summary`），跑一次抓不存在頁面的任務，貼出模型下一輪的回應。用一句話說明：少了這個數字，模型只能從 HTML 裡猜什麼？
+- **把 `available` 從 `unknown_tool` 拿掉**，用替身模型送一個不存在的工具名，貼出回填的內容。用一句話說明：模型現在要靠什麼猜到正確的名字？
+- **自我檢查能不能說明**：為什麼 `ok` 不能拿來表示「結果我不滿意」；為什麼必填欄位要從 schema 讀，不能另抄一份；`requests.Timeout` 為什麼要寫在 `RequestException` 前面。
 
 ## Week 5：執行紀錄與邊界：讓行為可追蹤、可限制
 
