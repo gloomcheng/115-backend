@@ -292,7 +292,6 @@ function checkIrreproducible(text, path, findings) {
 // diagram that lost its desc still renders, still passes the a11y guard on
 // <img> alt text, and silently stops saying anything.
 function checkDiagramClaims(text, path, findings) {
-  const lines = text.split('\n')
   for (const m of text.matchAll(/<svg\b/g)) {
     const upto = text.slice(0, m.index)
     const line = upto.split('\n').length
