@@ -1285,21 +1285,227 @@ reply: notes.txt 讀不到，改用 http_get 拿到 200，首頁內容是 ...
 
 ## Week 5：執行紀錄與邊界：讓行為可追蹤、可限制
 
-**心智模型**：能重跑不等於能解釋。沒有執行紀錄就難除錯；沒有邊界就不應執行危險動作。紀錄與限制屬於執行程式的責任。
+同樣是「讀不到筆記」，檔案不存在和程式拒絕讀取，下一步一樣嗎？第一種情況可以換檔名。第二種情況要先看程式允許讀哪裡。
 
-- **核心概念**：結構化 trace（如 JSONL，記錄 step、事件類型、請求/回應摘要、工具輸入輸出）、設定外部化（`NVIDIA_API_KEY`、model、`MAX_STEPS`、timeout）、最小權限（路徑或指令限制）、`--dry-run`。
-- **實作**：輸出可追讀的 trace 檔；從環境變數讀設定；為檔案或指令類工具加基本護欄；支援 dry-run 顯示預計動作而不執行。
-- **可觀察驗證**：可由 trace 還原每一步的決策與結果；越權操作被拒絕並留下原因。
-- **產出**：可設定的執行程式 + `trace.jsonl` 範例 + 設定/護欄說明。
+**期末要把第 1～6 週的成果整合成一套 Agent Runtime。** 用同一個 `harness.py` 接收任務、呼叫模型、執行工具、回填結果，最後說明為什麼停止。所有程式和紀錄都放在同一個 GitHub 儲存庫。
+
+先拿 Week 4 的 `week4_multi_tools.py` 做實驗。本週替工具加上限制，記下程式在哪一步做了什麼決定。下週把六週的功能接在一起，再加一項自己的設計。
+
+### 1. 先讓同一個工具跑出三種結果
+
+在第 4 週程式旁建立一個練習用的 `data` 目錄。裡面只放自編的測試資料。先確認 `data` 不是符號連結，而且裡面沒有同名檔案，再執行下列指令。
+
+```bash
+mkdir -p data
+echo "Friday: return two books." > data/notes.txt
+python3 -c "import week4_multi_tools as w; print(sorted(w.TOOLS))"
+```
+
+看到 `['http_get', 'read_file']` 就能繼續。如果找不到模組，先回到放著第 4 週程式的目錄。缺少 `requests` 時，在原本的 Python 虛擬環境執行 `python3 -m pip install requests`。
+
+建立 `week5_guard.py`。讀檔只開放練習目錄的文字檔，網路工具只允許抓取指定的範例首頁。工具收到的檔名以 `data` 為起點，所以傳入 `notes.txt` 即可。
+
+```python
+import json
+from pathlib import Path
+
+import requests
+from week4_multi_tools import dispatch, fail, ok
+
+ROOT = (Path(__file__).parent / "data").resolve()
+
+
+def guarded(name, arguments, dry_run=False):
+    try:
+        args = json.loads(arguments)
+    except (ValueError, TypeError):
+        return fail(name, "bad_arguments_json", "expected JSON")
+    if name == "http_get":
+        if args != {"url": "https://example.com/"}:
+            return fail(name, "denied", "URL not allowed")
+        if dry_run:
+            return ok(name, {"preview": True})
+        try:
+            resp = requests.get(args["url"], timeout=10, allow_redirects=False)
+        except requests.Timeout:
+            return fail(name, "timeout", "GET timed out")
+        except requests.RequestException:
+            return fail(name, "connection_error", "GET failed")
+        return ok(name, {"status_code": resp.status_code,
+                         "body_summary": resp.text[:120]})
+    if name != "read_file":
+        return fail(name, "denied", "tool not allowed")
+    try:
+        path = args["path"]
+        if not isinstance(path, str) or set(args) != {"path"}:
+            raise ValueError
+        target = (ROOT / path).resolve()
+        target.relative_to(ROOT)
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+        return fail(name, "denied", "invalid arguments or outside data")
+    if target.suffix != ".txt":
+        return fail(name, "denied", "only .txt files")
+    if dry_run:
+        return ok(name, {"preview": True})
+    return dispatch(name, json.dumps({"path": str(target)}))
+```
+
+`resolve()` 先算出實際位置，包含符號連結指向的地方。`relative_to(ROOT)` 遇到目錄外的路徑會拋出 `ValueError`。程式在呼叫 `dispatch` **之前**就能拒絕這次要求。預覽也要先過同一關。
+
+### 2. 記下判斷結果，別把整份筆記寫進紀錄
+
+在同一個檔案末尾加上這段。每行都是一個獨立的 JSON 物件，這種格式叫 JSON Lines（JSONL）。把一次任務依序留下的事件合起來，就是這次執行的紀錄（trace）。
+
+```python
+def record(stream, step, event, **fields):
+    print(json.dumps(dict(step=step, event=event, **fields)), file=stream)
+
+
+if __name__ == "__main__":
+    cases = [("notes.txt", False), ("../notes.txt", False),
+             ("notes.txt", True), ("missing.txt", False)]
+    with open("trace.jsonl", "w", encoding="utf-8") as stream:
+        for step, (path, preview) in enumerate(cases, 1):
+            result = guarded("read_file", json.dumps({"path": path}), preview)
+            outcome = "preview" if preview else "read"
+            if not result["ok"]:
+                outcome = result["error"]["type"]
+            record(stream, step, "tool", tool="read_file",
+                   path=path, outcome=outcome)
+```
+
+```bash
+python3 week5_guard.py
+cat trace.jsonl
+```
+
+每次執行都會重新寫入 `trace.jsonl`。這四筆是四個固定測試，沒有呼叫模型，也不需要金鑰。假設 `data` 裡只有剛才建立的筆記，依序會看到以下結果。
+
+| 輸入 | outcome | 從哪裡判斷 |
+| --- | --- | --- |
+| `notes.txt` | `read` | 通過檢查，工具讀到檔案 |
+| `../notes.txt` | `denied` | 路徑越界，工具沒有執行 |
+| `notes.txt` 加預覽 | `preview` | 可以讀，這次只預告動作 |
+| `missing.txt` | `file_not_found` | 路徑合法，工具實際讀取時找不到檔案 |
+
+試著把第三筆改成 `("missing.txt", True)`。如果結果是 `file_not_found`，代表你在預覽時已經讀了檔案。檢查 `dry_run` 和 `dispatch` 的先後順序。
+
+### 3. 把檢查接回第 4 週的迴圈
+
+複製 `week4_multi_tools.py` 為 `harness.py`，保留原檔供 `week5_guard.py` 匯入。在新檔開頭加入 `from week5_guard import guarded, record`。把函式宣告改成 `def run(task, stream, dry_run=False):`。
+
+在 `for call in calls:` 內，用下面這段取代原本的 `result = dispatch(...)`。保留後面的 `messages.append(...)`，讓模型在下一輪讀到相同的 `tool_call_id` 和結果。
+
+```python
+name = call["function"]["name"]
+result = guarded(name, call["function"]["arguments"], dry_run)
+record(stream, step, "tool", tool=name, call_id=call["id"],
+       ok=result["ok"], preview=result.get("result", {}).get("preview", False),
+       error=result.get("error", {}).get("type"))
+```
+
+保留第 4 週兩個工具的描述格式。把 `read_file` 的說明改成 `Read a .txt file relative to data/`，把 `http_get` 的說明改成 `Fetch only https://example.com/`。網址必須完全相同，程式也不跟隨重新導向。預覽只記下動作，兩個工具都不執行。
+
+在 `call_model(messages, stream, step)` 送出前記下訊息數，收到回應後記下 HTTP 狀態碼。將 `run` 裡的呼叫同步改成 `call_model(messages, stream, step)`。不要把請求標頭、金鑰、完整訊息或檔案內容寫進紀錄。
+
+| 位置 | 加入的程式 |
+| --- | --- |
+| 發出模型請求前 | `record(stream, step, "request", messages=len(messages))` |
+| 收到回應、解析 JSON 前 | `record(stream, step, "response", status=resp.status_code)` |
+| 沒有工具呼叫，準備回傳答案 | `record(stream, step, "stop", reason="final")` |
+| 用完迴圈步數 | `record(stream, step, "stop", reason="max_steps")` |
+
+保留從環境變數讀取的 `NVIDIA_API_KEY`。在第 4 週的 `MODEL` 賦值後，用以下設定取代原本的 `MAX_STEPS = 6`。將 `requests.post` 的 `timeout=60` 改成 `timeout=TIMEOUT`。
+
+```python
+MODEL = os.getenv("MODEL", MODEL)
+MAX_STEPS = int(os.getenv("MAX_STEPS", "6"))
+TIMEOUT = int(os.getenv("TIMEOUT", "60"))
+if MAX_STEPS < 1 or TIMEOUT < 1:
+    raise ValueError("MAX_STEPS and TIMEOUT must be positive")
+```
+
+在 `run` 的每一輪用以下程式處理逾時。測試時可沿用第 4 週的替身模型，把函式改成接收 `messages, stream, step`，並在裡面執行 `raise requests.Timeout()`。
+
+```python
+try:
+    message = call_model(messages, stream, step)
+except requests.Timeout:
+    record(stream, step, "stop", reason="timeout")
+    return None
+```
+
+**本週自我檢查**：留下四筆測試紀錄，並在 README 寫出哪一筆在讀檔前就被拒絕。接好下週的啟動指令後，再試一次模型請求逾時，記下 `timeout` 後停止。逾時沒有收到回應，就沒有 HTTP 狀態碼可填。
+
+---
 
 ## Week 6：整合驗收：一個可追蹤的 CLI agent
 
-**心智模型**：驗收重點不是「看起來聰明」，而是行為可預期、失敗可解釋、證據可檢查。
+同學拿到你的 GitHub 網址後，能不能只啟動一次程式，就看見前六週的功能一起運作？用同一個任務驗收：先讀一份找不到的筆記，失敗後改抓範例首頁，再說明發生了什麼。
 
-- **核心概念**：CLI 介面、端到端任務、停止條件與限制說明、設計取捨。
-- **實作**：整合為 `python harness.py "任務描述"`（或等價介面）；完成一個端到端示範（依課堂環境選定，例如透過 HTTP 取得資訊後彙整，或讀取本地資料後產出摘要）；撰寫 `README.md` 說明架構、工具清單、停止條件、安全限制與已知限制。
-- **可觀察驗證**：他人可依 trace 指出第 N 步送出的 Request、收到的 Response/status、執行的工具與停止原因。
-- **產出**：可執行 CLI agent + demo trace + `README.md`。
+| 週次 | 在同一套程式裡看什麼 |
+| --- | --- |
+| 1．模型 API | 找到第一筆模型請求和回應狀態碼 |
+| 2．工具分派 | 指出模型要求的工具名稱和程式實際執行的函式 |
+| 3．多輪對話 | 對照回填前後的訊息數，追到下一次模型請求 |
+| 4．多工具與錯誤回填 | 讀檔失敗後，把錯誤交還模型，再呼叫網路工具 |
+| 5．紀錄與限制 | 在同一份紀錄找到每一步的結果、預覽或拒絕原因 |
+| 6．整合與延伸 | 用一個命令列入口完成任務，示範自己新增的功能 |
+
+可以拆成多個 Python 模組。把六份程式放在一起，卻必須逐一手動執行，還沒有完成整合。
+
+### 1. 從終端機交代任務
+
+把 `harness.py` 最後原本寫死任務的 `if __name__` 區塊換掉。這裡的 `--dry-run` 只預覽工具動作，模型仍會收到任務並可能計費。想完全離線測試，請用上一週的固定案例。
+
+```python
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("task")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    with open("demo.jsonl", "w", encoding="utf-8") as stream:
+        run(args.task, stream, dry_run=args.dry_run)
+```
+
+載入自己的金鑰後執行下列指令。每次執行會覆寫 `demo.jsonl`，所以先把預覽結果另存。只用可以傳給模型的練習檔。
+
+```bash
+python3 harness.py --dry-run "Read notes.txt once and report the planned action."
+cp demo.jsonl preview.jsonl
+python3 harness.py "Read missing.txt first. If it fails, fetch https://example.com/ and explain both results."
+cat demo.jsonl
+```
+
+先確認 `data` 裡沒有 `missing.txt`。預期先看到 `read_file` 回傳 `file_not_found`，再看到 `http_get`，最後是 `stop`。若模型沒有照順序做，檢查下一輪是否包含失敗的工具結果。
+
+如果紀錄只有 `request → response → stop`，模型直接回答了。找不到 `tool` 事件，就無法證明它讀過筆記。先檢查送出的工具描述和任務中的檔名。
+
+### 2. 用同一個任務驗證自己的設計
+
+選一個你實際遇到的問題，新增一個工具，或改進一項控制工具執行的規則。以下任選一個方向，也可以自訂。
+
+| 遇到的問題 | 可以怎麼改 | 要看哪個結果 |
+| --- | --- | --- |
+| 筆記太長，前 200 字找不到日期 | 新增搜尋關鍵字的工具，沿用讀檔範圍限制 | 把日期放在第 201 字以後，記下命中行號 |
+| 模型反覆要求同一份檔案 | 限制同一組工具和參數的重複次數 | 用第 4 週的替身模型重複請求，記下何時停止 |
+| 工具回傳太多文字 | 限制每次回填的字數 | 用同一份長筆記，比較截短前後實際回填的字數 |
+
+在 README 用一個例子說明原本遇到什麼問題、改了哪裡，以及哪一筆紀錄能證明差異。以重複讀檔為例，`MAX_STEPS` 限制整個任務的輪數。你新增的規則要能分辨「重讀同一份」和「依序讀兩份」才有作用。
+
+### 3. 交給另一個人重跑
+
+開一個新的目錄，重新下載自己的儲存庫，照 README 安裝套件、設定環境變數並執行示範。對照以下三項。
+
+- **程式**：將第 1～6 週整合在同一套程式裡。放入 `harness.py`、它匯入的模組和示範用的練習檔。
+- **紀錄**：附上第 5 週的 `trace.jsonl` 和第 6 週的 `demo.jsonl`。指出一次模型請求、工具結果、下一輪回應和停止原因。
+- **README**：寫出啟動指令、工具用途、設定、存取限制、停止條件和自己的設計。列出已知限制。使用 AI 協作時，說明它協助了哪部分、你如何驗證。
+
+提交前檢查程式、紀錄與 Git 歷史，移除個資並排除 `.env`。若金鑰曾經提交，立即撤銷並換發。
+
+**請於 2027 年 1 月 8 日（五）23:59 前，在雲科大線上學習平台繳交一個 GitHub 儲存庫連結。** 貼上專案首頁網址，例如 `https://github.com/你的帳號/你的專案`。若儲存庫設為私人，先確認老師有讀取權限。
 
 ---
 
